@@ -241,7 +241,7 @@ export const ProblemsJourneyView: React.FC<ProblemsJourneyViewProps> = ({
       } catch {
         setStatus('active');
       }
-    }, 380);
+    }, 520);
 
     return true;
   };

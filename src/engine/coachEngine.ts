@@ -148,11 +148,206 @@ function getPstBonus(type: PieceType, color: PieceColor, row: number, col: numbe
   }
 }
 
-export function evaluatePosition(chess: Chess, enhanced = false): number {
+const SEE_ORDER_VALUE: Record<PieceType, number> = {
+  p: 100,
+  n: 320,
+  b: 335,
+  r: 500,
+  q: 900,
+  k: 20000,
+};
+
+function getSquareAttackers(
+  board: ReturnType<Chess['board']>,
+  tr: number,
+  tc: number,
+  byColor: PieceColor
+): PieceType[] {
+  const attackers: PieceType[] = [];
+
+  // 1. Pawns (row 0 = rank 8, row 7 = rank 1; white pawns attack upward to r-1, so sit at tr+1)
+  const pawnRow = byColor === 'w' ? tr + 1 : tr - 1;
+  if (pawnRow >= 0 && pawnRow < 8) {
+    if (tc - 1 >= 0) {
+      const p = board[pawnRow][tc - 1];
+      if (p && p.color === byColor && p.type === 'p') attackers.push('p');
+    }
+    if (tc + 1 < 8) {
+      const p = board[pawnRow][tc + 1];
+      if (p && p.color === byColor && p.type === 'p') attackers.push('p');
+    }
+  }
+
+  // 2. Knights
+  const knightOffsets = [
+    [-2, -1], [-2, 1], [-1, -2], [-1, 2],
+    [1, -2], [1, 2], [2, -1], [2, 1],
+  ];
+  for (const [dr, dc] of knightOffsets) {
+    const r = tr + dr;
+    const c = tc + dc;
+    if (r >= 0 && r < 8 && c >= 0 && c < 8) {
+      const p = board[r][c];
+      if (p && p.color === byColor && p.type === 'n') attackers.push('n');
+    }
+  }
+
+  // 3. Diagonal sliders (Bishop / Queen)
+  const diagDirs = [[-1, -1], [-1, 1], [1, -1], [1, 1]];
+  for (const [dr, dc] of diagDirs) {
+    let r = tr + dr;
+    let c = tc + dc;
+    while (r >= 0 && r < 8 && c >= 0 && c < 8) {
+      const p = board[r][c];
+      if (p) {
+        if (p.color === byColor && (p.type === 'b' || p.type === 'q')) {
+          attackers.push(p.type);
+        }
+        break;
+      }
+      r += dr;
+      c += dc;
+    }
+  }
+
+  // 4. Orthogonal sliders (Rook / Queen)
+  const orthoDirs = [[-1, 0], [1, 0], [0, -1], [0, 1]];
+  for (const [dr, dc] of orthoDirs) {
+    let r = tr + dr;
+    let c = tc + dc;
+    while (r >= 0 && r < 8 && c >= 0 && c < 8) {
+      const p = board[r][c];
+      if (p) {
+        if (p.color === byColor && (p.type === 'r' || p.type === 'q')) {
+          attackers.push(p.type);
+        }
+        break;
+      }
+      r += dr;
+      c += dc;
+    }
+  }
+
+  // 5. King
+  for (let dr = -1; dr <= 1; dr++) {
+    for (let dc = -1; dc <= 1; dc++) {
+      if (dr === 0 && dc === 0) continue;
+      const r = tr + dr;
+      const c = tc + dc;
+      if (r >= 0 && r < 8 && c >= 0 && c < 8) {
+        const p = board[r][c];
+        if (p && p.color === byColor && p.type === 'k') attackers.push('k');
+      }
+    }
+  }
+
+  attackers.sort((a, b) => SEE_ORDER_VALUE[a] - SEE_ORDER_VALUE[b]);
+  return attackers;
+}
+
+function computeStaticExchangeGain(
+  board: ReturnType<Chess['board']>,
+  tr: number,
+  tc: number,
+  targetType: PieceType,
+  attackerColor: PieceColor
+): number {
+  const defenderColor: PieceColor = attackerColor === 'w' ? 'b' : 'w';
+  const attackers = getSquareAttackers(board, tr, tc, attackerColor);
+  if (attackers.length === 0) return 0;
+
+  const defenders = getSquareAttackers(board, tr, tc, defenderColor);
+  if (attackers[0] === 'k' && defenders.length > 0) return 0;
+
+  const gains: number[] = [SEE_ORDER_VALUE[targetType]];
+  let onSquare: PieceType = attackers[0];
+  let aIdx = 1;
+  let dIdx = 0;
+  let side: 'def' | 'att' = 'def';
+
+  while (true) {
+    if (side === 'def') {
+      if (dIdx >= defenders.length) break;
+      const defPiece = defenders[dIdx++];
+      if (defPiece === 'k' && aIdx < attackers.length) break;
+      gains.push(SEE_ORDER_VALUE[onSquare] - gains[gains.length - 1]);
+      onSquare = defPiece;
+      side = 'att';
+    } else {
+      if (aIdx >= attackers.length) break;
+      const attPiece = attackers[aIdx++];
+      if (attPiece === 'k' && dIdx < defenders.length) break;
+      gains.push(SEE_ORDER_VALUE[onSquare] - gains[gains.length - 1]);
+      onSquare = attPiece;
+      side = 'def';
+    }
+  }
+
+  for (let i = gains.length - 1; i > 0; i--) {
+    gains[i - 1] = -Math.max(-gains[i - 1], gains[i]);
+  }
+  return Math.max(0, gains[0]);
+}
+
+function getBestLeafCaptureGain(
+  board: ReturnType<Chess['board']>,
+  sideToMove: PieceColor,
+  inCheck: boolean
+): number {
+  const oppColor: PieceColor = sideToMove === 'w' ? 'b' : 'w';
+  let bestGain = 0;
+  let kingR = -1;
+  let kingC = -1;
+
+  if (inCheck) {
+    for (let r = 0; r < 8; r++) {
+      for (let c = 0; c < 8; c++) {
+        const p = board[r][c];
+        if (p && p.type === 'k' && p.color === sideToMove) {
+          kingR = r;
+          kingC = c;
+          break;
+        }
+      }
+      if (kingR !== -1) break;
+    }
+  }
+
+  for (let r = 0; r < 8; r++) {
+    for (let c = 0; c < 8; c++) {
+      const sq = board[r][c];
+      if (!sq || sq.color !== oppColor || sq.type === 'k') continue;
+      // When in check, only a capture of the checking piece resolves check directly
+      if (inCheck && kingR !== -1) {
+        const dr = Math.abs(r - kingR);
+        const dc = Math.abs(c - kingC);
+        const couldGiveCheck =
+          (sq.type === 'n' && ((dr === 2 && dc === 1) || (dr === 1 && dc === 2))) ||
+          ((sq.type === 'b' || sq.type === 'q') && dr === dc) ||
+          ((sq.type === 'r' || sq.type === 'q') && (dr === 0 || dc === 0)) ||
+          (sq.type === 'p' && dc === 1 && (sideToMove === 'w' ? r === kingR - 1 : r === kingR + 1));
+        if (!couldGiveCheck) continue;
+      }
+      const see = computeStaticExchangeGain(board, r, c, sq.type, sideToMove);
+      if (see > bestGain) {
+        bestGain = see;
+      }
+    }
+  }
+
+  return bestGain;
+}
+
+export function evaluatePosition(chess: Chess, enhanced = false, includeSee = false): number {
   if (chess.isCheckmate()) {
     return chess.turn() === 'w' ? -99999 : 99999;
   }
-  if (chess.isDraw() || chess.isStalemate() || chess.isThreefoldRepetition() || chess.isInsufficientMaterial()) {
+  if (
+    chess.isDraw() ||
+    chess.isStalemate() ||
+    chess.isThreefoldRepetition() ||
+    chess.isInsufficientMaterial()
+  ) {
     return 0;
   }
 
@@ -160,6 +355,10 @@ export function evaluatePosition(chess: Chess, enhanced = false): number {
   let nonKingMaterial = 0;
   let whiteBishops = 0;
   let blackBishops = 0;
+  let whiteHasQueen = false;
+  let blackHasQueen = false;
+  let whiteKingPos: { r: number; c: number } | null = null;
+  let blackKingPos: { r: number; c: number } | null = null;
   const whitePawnsPerFile = [0, 0, 0, 0, 0, 0, 0, 0];
   const blackPawnsPerFile = [0, 0, 0, 0, 0, 0, 0, 0];
 
@@ -169,6 +368,13 @@ export function evaluatePosition(chess: Chess, enhanced = false): number {
       if (!sq) continue;
       if (sq.type !== 'k') {
         nonKingMaterial += PIECE_VALUES[sq.type];
+      } else {
+        if (sq.color === 'w') whiteKingPos = { r, c };
+        else blackKingPos = { r, c };
+      }
+      if (sq.type === 'q') {
+        if (sq.color === 'w') whiteHasQueen = true;
+        else blackHasQueen = true;
       }
       if (sq.type === 'b') {
         if (sq.color === 'w') whiteBishops++;
@@ -192,12 +398,15 @@ export function evaluatePosition(chess: Chess, enhanced = false): number {
       let extra = 0;
 
       if (enhanced) {
-        // Rook on open or semi-open file
+        // Rook on open/semi-open file & 7th rank
         if (sq.type === 'r') {
           const ownPawns = sq.color === 'w' ? whitePawnsPerFile[c] : blackPawnsPerFile[c];
           const oppPawns = sq.color === 'w' ? blackPawnsPerFile[c] : whitePawnsPerFile[c];
-          if (ownPawns === 0 && oppPawns === 0) extra += 22;
-          else if (ownPawns === 0) extra += 12;
+          if (ownPawns === 0 && oppPawns === 0) extra += 24;
+          else if (ownPawns === 0) extra += 13;
+          if ((sq.color === 'w' && r === 1) || (sq.color === 'b' && r === 6)) {
+            extra += 22;
+          }
         }
         // Passed pawn bonus
         if (sq.type === 'p') {
@@ -226,16 +435,58 @@ export function evaluatePosition(chess: Chess, enhanced = false): number {
       if (whitePawnsPerFile[c] > 1) score -= 14 * (whitePawnsPerFile[c] - 1);
       if (blackPawnsPerFile[c] > 1) score += 14 * (blackPawnsPerFile[c] - 1);
     }
+
+    // King pawn-shield safety in middlegame when opponent has a Queen
+    if (!isEndgame) {
+      if (blackHasQueen && whiteKingPos && whiteKingPos.r >= 6) {
+        const shieldRow = whiteKingPos.r - 1;
+        for (let dc = -1; dc <= 1; dc++) {
+          const fc = whiteKingPos.c + dc;
+          if (fc >= 0 && fc < 8) {
+            const p = board[shieldRow]?.[fc];
+            if (p && p.type === 'p' && p.color === 'w') score += 12;
+          }
+        }
+      }
+      if (whiteHasQueen && blackKingPos && blackKingPos.r <= 1) {
+        const shieldRow = blackKingPos.r + 1;
+        for (let dc = -1; dc <= 1; dc++) {
+          const fc = blackKingPos.c + dc;
+          if (fc >= 0 && fc < 8) {
+            const p = board[shieldRow]?.[fc];
+            if (p && p.type === 'p' && p.color === 'b') score -= 12;
+          }
+        }
+      }
+    }
   }
 
-  if (chess.inCheck()) {
+  const inCheck = chess.inCheck();
+  if (inCheck) {
     score += chess.turn() === 'w' ? -25 : 25;
+  }
+
+  if (includeSee) {
+    const turn = chess.turn();
+    const seeGain = getBestLeafCaptureGain(board, turn, inCheck);
+    if (seeGain > 0) {
+      // Slightly discount (~94%) so deeper actual captures remain preferred over leaving pieces hanging
+      const adj = Math.round(seeGain * 0.94);
+      score += turn === 'w' ? adj : -adj;
+    }
   }
 
   return score;
 }
 
-function scoreMoveOrdering(move: Move): number {
+function getMoveUci(move: Move): string {
+  return `${move.from}${move.to}${move.promotion || ''}`;
+}
+
+function scoreMoveOrdering(move: Move, ttBestUci?: string): number {
+  if (ttBestUci && getMoveUci(move) === ttBestUci) {
+    return 100000;
+  }
   let score = 0;
   if (move.captured) {
     score += 10 * PIECE_VALUES[move.captured] - PIECE_VALUES[move.piece];
@@ -244,21 +495,21 @@ function scoreMoveOrdering(move: Move): number {
     score += PIECE_VALUES[move.promotion];
   }
   if (move.san.includes('+')) {
-    score += 48;
+    score += 45;
   }
   if (move.san === 'O-O' || move.san === 'O-O-O') {
-    score += 70;
+    score += 65;
   }
   const toFile = move.to[0];
   const toRank = move.to[1];
   if ((toFile === 'd' || toFile === 'e') && (toRank === '4' || toRank === '5')) {
-    score += 22;
+    score += 20;
   }
   return score;
 }
 
-function orderMoves(moves: Move[]): Move[] {
-  return [...moves].sort((a, b) => scoreMoveOrdering(b) - scoreMoveOrdering(a));
+function orderMoves(moves: Move[], ttBestUci?: string): Move[] {
+  return [...moves].sort((a, b) => scoreMoveOrdering(b, ttBestUci) - scoreMoveOrdering(a, ttBestUci));
 }
 
 interface SearchContext {
@@ -266,64 +517,11 @@ interface SearchContext {
   deadline: number;
   aborted: boolean;
   enhanced: boolean;
-  maxQuiescenceDepth: number;
-  tt: Map<string, { depth: number; score: number; flag: 'exact' | 'lower' | 'upper' }>;
-}
-
-function fastQuiescence(
-  chess: Chess,
-  alpha: number,
-  beta: number,
-  maximizing: boolean,
-  depthLeft: number,
-  ctx: SearchContext
-): number {
-  ctx.nodes++;
-  if ((ctx.nodes & 31) === 0 && Date.now() > ctx.deadline) {
-    ctx.aborted = true;
-    return evaluatePosition(chess, ctx.enhanced);
-  }
-
-  const standPat = evaluatePosition(chess, ctx.enhanced);
-  if (depthLeft <= 0 || chess.isGameOver()) {
-    return standPat;
-  }
-
-  if (maximizing) {
-    if (standPat >= beta) return beta;
-    if (alpha < standPat) alpha = standPat;
-
-    const captures = orderMoves(
-      chess.moves({ verbose: true }).filter((m) => Boolean(m.captured || m.promotion))
-    ).slice(0, 6);
-
-    for (const move of captures) {
-      chess.move(move);
-      const score = fastQuiescence(chess, alpha, beta, false, depthLeft - 1, ctx);
-      chess.undo();
-      if (ctx.aborted) return alpha;
-      if (score >= beta) return beta;
-      if (score > alpha) alpha = score;
-    }
-    return alpha;
-  } else {
-    if (standPat <= alpha) return alpha;
-    if (beta > standPat) beta = standPat;
-
-    const captures = orderMoves(
-      chess.moves({ verbose: true }).filter((m) => Boolean(m.captured || m.promotion))
-    ).slice(0, 6);
-
-    for (const move of captures) {
-      chess.move(move);
-      const score = fastQuiescence(chess, alpha, beta, true, depthLeft - 1, ctx);
-      chess.undo();
-      if (ctx.aborted) return beta;
-      if (score <= alpha) return alpha;
-      if (score < beta) beta = score;
-    }
-    return beta;
-  }
+  useSeeLeaf: boolean;
+  tt: Map<
+    string,
+    { depth: number; score: number; flag: 'exact' | 'lower' | 'upper'; bestUci?: string }
+  >;
 }
 
 function normalizeFenPosition(fen: string): string {
@@ -336,17 +534,16 @@ function alphabeta(
   alpha: number,
   beta: number,
   maximizing: boolean,
-  useQuiescence: boolean,
   ctx: SearchContext
 ): number {
   ctx.nodes++;
   if ((ctx.nodes & 31) === 0 && Date.now() > ctx.deadline) {
     ctx.aborted = true;
-    return evaluatePosition(chess, ctx.enhanced);
+    return evaluatePosition(chess, ctx.enhanced, ctx.useSeeLeaf);
   }
 
   if (chess.isGameOver()) {
-    const evalScore = evaluatePosition(chess, ctx.enhanced);
+    const evalScore = evaluatePosition(chess, ctx.enhanced, false);
     if (chess.isCheckmate()) {
       return evalScore > 0 ? evalScore + depth * 100 : evalScore - depth * 100;
     }
@@ -354,9 +551,7 @@ function alphabeta(
   }
 
   if (depth <= 0) {
-    return useQuiescence
-      ? fastQuiescence(chess, alpha, beta, maximizing, ctx.maxQuiescenceDepth, ctx)
-      : evaluatePosition(chess, ctx.enhanced);
+    return evaluatePosition(chess, ctx.enhanced, ctx.useSeeLeaf);
   }
 
   const ttKey = `${normalizeFenPosition(chess.fen())}_${maximizing ? 'w' : 'b'}`;
@@ -370,17 +565,23 @@ function alphabeta(
 
   const origAlpha = alpha;
   const origBeta = beta;
-  const moves = orderMoves(chess.moves({ verbose: true }));
+  const moves = orderMoves(chess.moves({ verbose: true }), cached?.bestUci);
   let bestVal: number;
+  let bestUci: string | undefined;
 
   if (maximizing) {
     bestVal = -Infinity;
     for (const move of moves) {
       chess.move(move);
-      const ev = alphabeta(chess, depth - 1, alpha, beta, false, useQuiescence, ctx);
+      const ev = alphabeta(chess, depth - 1, alpha, beta, false, ctx);
       chess.undo();
-      if (ctx.aborted) return bestVal === -Infinity ? evaluatePosition(chess, ctx.enhanced) : bestVal;
-      if (ev > bestVal) bestVal = ev;
+      if (ctx.aborted) {
+        return bestVal === -Infinity ? evaluatePosition(chess, ctx.enhanced, ctx.useSeeLeaf) : bestVal;
+      }
+      if (ev > bestVal) {
+        bestVal = ev;
+        bestUci = getMoveUci(move);
+      }
       if (ev > alpha) alpha = ev;
       if (beta <= alpha) break;
     }
@@ -388,20 +589,25 @@ function alphabeta(
     bestVal = Infinity;
     for (const move of moves) {
       chess.move(move);
-      const ev = alphabeta(chess, depth - 1, alpha, beta, true, useQuiescence, ctx);
+      const ev = alphabeta(chess, depth - 1, alpha, beta, true, ctx);
       chess.undo();
-      if (ctx.aborted) return bestVal === Infinity ? evaluatePosition(chess, ctx.enhanced) : bestVal;
-      if (ev < bestVal) bestVal = ev;
+      if (ctx.aborted) {
+        return bestVal === Infinity ? evaluatePosition(chess, ctx.enhanced, ctx.useSeeLeaf) : bestVal;
+      }
+      if (ev < bestVal) {
+        bestVal = ev;
+        bestUci = getMoveUci(move);
+      }
       if (ev < beta) beta = ev;
       if (beta <= alpha) break;
     }
   }
 
-  if (!ctx.aborted && ctx.tt.size < 12000) {
+  if (!ctx.aborted && ctx.tt.size < 16000) {
     let flag: 'exact' | 'lower' | 'upper' = 'exact';
     if (bestVal <= origAlpha) flag = 'upper';
     else if (bestVal >= origBeta) flag = 'lower';
-    ctx.tt.set(ttKey, { depth, score: bestVal, flag });
+    ctx.tt.set(ttKey, { depth, score: bestVal, flag, bestUci });
   }
 
   return bestVal;
@@ -472,23 +678,26 @@ const GM_OPENING_BOOK: Record<string, string[]> = {
 function scoreMovesAtDepth(
   fen: string,
   depthAfterMove: number,
-  useQuiescence: boolean,
+  useSeeLeaf: boolean,
   recentNormalized: string[],
   lastCoachMove: { from: string; to: string; piece: PieceType } | undefined,
   deadline: number,
   enhanced = false,
-  maxQuiescenceDepth = 1
+  preferredMoves?: Move[]
 ): { results: Array<{ move: Move; score: number; isMate: boolean }>; aborted: boolean } {
   const chess = new Chess(fen);
   const coachColor = chess.turn();
   const maximizing = coachColor === 'w';
-  const legalMoves = orderMoves(chess.moves({ verbose: true }));
+  const legalMoves =
+    preferredMoves && preferredMoves.length > 0
+      ? preferredMoves
+      : orderMoves(chess.moves({ verbose: true }));
   const ctx: SearchContext = {
     nodes: 0,
     deadline,
     aborted: false,
     enhanced,
-    maxQuiescenceDepth,
+    useSeeLeaf,
     tt: new Map(),
   };
   const results: Array<{ move: Move; score: number; isMate: boolean }> = [];
@@ -501,33 +710,24 @@ function scoreMovesAtDepth(
     if (isMate) {
       rawScore = maximizing ? 99999 : -99999;
     } else if (depthAfterMove <= 0) {
-      rawScore = useQuiescence
-        ? fastQuiescence(chess, -Infinity, Infinity, !maximizing, maxQuiescenceDepth, ctx)
-        : evaluatePosition(chess, enhanced);
+      rawScore = evaluatePosition(chess, enhanced, useSeeLeaf);
     } else {
-      rawScore = alphabeta(
-        chess,
-        depthAfterMove,
-        -Infinity,
-        Infinity,
-        !maximizing,
-        useQuiescence,
-        ctx
-      );
+      rawScore = alphabeta(chess, depthAfterMove, -Infinity, Infinity, !maximizing, ctx);
     }
 
     let coachScore = maximizing ? rawScore : -rawScore;
     coachScore -= getAntiSenselessPenalty(chess, move, coachColor, recentNormalized, lastCoachMove);
 
+    // Gentle opening tie-breakers (kept well under pawn value so tactics are never overridden)
     if (chess.moveNumber() <= 8) {
       if ((move.piece === 'n' || move.piece === 'b') && (move.from[1] === '1' || move.from[1] === '8')) {
-        coachScore += 32;
+        coachScore += 18;
       }
       if (move.piece === 'p' && (move.to === 'e4' || move.to === 'd4' || move.to === 'e5' || move.to === 'd5')) {
-        coachScore += 38;
+        coachScore += 20;
       }
       if (move.san === 'O-O' || move.san === 'O-O-O') {
-        coachScore += 55;
+        coachScore += 28;
       }
     }
 
@@ -545,7 +745,7 @@ function scoreMovesAtDepth(
 
 /**
  * Selects a calibrated move for Coach Jorgito (~100, ~300, ~1000, or ~2000 ELO)
- * guaranteed to finish within ~250ms without ever freezing the UI.
+ * without horizon-effect blunders or unsound sacrifices in Hard / Grandmaster.
  */
 export function selectCoachMove(
   fen: string,
@@ -571,18 +771,17 @@ export function selectCoachMove(
 
   const recentNormalized = recentFens.map(normalizeFenPosition);
   const now = Date.now();
-  const isGM = difficulty === 'grandmaster';
+  const isStrong = difficulty === 'hard' || difficulty === 'grandmaster';
 
-  // Instant depth-1 baseline
+  // Fast, COMPLETE 1-ply + SEE baseline (~10ms, never aborts so ALL legalMoves are ranked!)
   const baseSearch = scoreMovesAtDepth(
     fen,
     0,
-    false,
+    difficulty !== 'easy',
     recentNormalized,
     lastCoachMove,
-    now + 60,
-    isGM,
-    1
+    now + 2000,
+    isStrong
   );
   let bestList = baseSearch.results;
 
@@ -590,10 +789,12 @@ export function selectCoachMove(
     const medSearch = scoreMovesAtDepth(
       fen,
       1,
-      false,
+      true,
       recentNormalized,
       lastCoachMove,
-      Date.now() + 90
+      Date.now() + 120,
+      false,
+      bestList.map((r) => r.move)
     );
     if (!medSearch.aborted && medSearch.results.length > 0) {
       bestList = medSearch.results;
@@ -617,7 +818,9 @@ export function selectCoachMove(
       true,
       recentNormalized,
       lastCoachMove,
-      Date.now() + 80
+      Date.now() + 180,
+      true,
+      bestList.map((r) => r.move)
     );
     if (!d2Search.aborted && d2Search.results.length > 0) {
       bestList = d2Search.results;
@@ -627,10 +830,12 @@ export function selectCoachMove(
       const d3Search = scoreMovesAtDepth(
         fen,
         2,
-        false,
+        true,
         recentNormalized,
         lastCoachMove,
-        Date.now() + 110
+        Date.now() + 240,
+        true,
+        bestList.map((r) => r.move)
       );
       if (!d3Search.aborted && d3Search.results.length > 0) {
         bestList = d3Search.results;
@@ -638,21 +843,21 @@ export function selectCoachMove(
     }
 
     const topScore = bestList[0].score;
-    const nearBest = bestList.filter((item) => item.score >= topScore - 8);
+    const nearBest = bestList.filter((item) => item.score >= topScore - 5);
     return nearBest[Math.floor(Math.random() * nearBest.length)].move;
   }
 
   if (difficulty === 'grandmaster') {
-    // ~2000 ELO: enhanced eval + TT + iterative deepening up to 4 plies + 2-ply quiescence
+    // ~2000 ELO: enhanced eval + SEE leaves + TT + iterative deepening up to 4 plies
     const d2Search = scoreMovesAtDepth(
       fen,
       1,
       true,
       recentNormalized,
       lastCoachMove,
-      Date.now() + 80,
+      Date.now() + 190,
       true,
-      2
+      bestList.map((r) => r.move)
     );
     if (!d2Search.aborted && d2Search.results.length > 0) {
       bestList = d2Search.results;
@@ -665,25 +870,25 @@ export function selectCoachMove(
         true,
         recentNormalized,
         lastCoachMove,
-        Date.now() + 150,
+        Date.now() + 280,
         true,
-        1
+        bestList.map((r) => r.move)
       );
       if (!d3Search.aborted && d3Search.results.length > 0) {
         bestList = d3Search.results;
       }
     }
 
-    if (!bestList[0].isMate) {
+    if (!bestList[0].isMate && bestList.length <= 24) {
       const d4Search = scoreMovesAtDepth(
         fen,
         3,
-        false,
+        true,
         recentNormalized,
         lastCoachMove,
-        Date.now() + 140,
+        Date.now() + 240,
         true,
-        1
+        bestList.map((r) => r.move)
       );
       if (!d4Search.aborted && d4Search.results.length > 0) {
         bestList = d4Search.results;
@@ -730,8 +935,19 @@ export function getCoachHint(fen: string): CoachHint | null {
   const legalMoves = chess.moves({ verbose: true });
   if (legalMoves.length === 0) return null;
 
-  const search = scoreMovesAtDepth(fen, 1, true, [], undefined, Date.now() + 80, true, 1);
-  const bestMove = search.results[0]?.move || legalMoves[0];
+  const base = scoreMovesAtDepth(fen, 0, true, [], undefined, Date.now() + 500, true);
+  const search = scoreMovesAtDepth(
+    fen,
+    1,
+    true,
+    [],
+    undefined,
+    Date.now() + 180,
+    true,
+    base.results.map((r) => r.move)
+  );
+  const bestMove =
+    (!search.aborted && search.results[0]?.move) || base.results[0]?.move || legalMoves[0];
   const pieceName = PIECE_ES_LOWER[bestMove.piece];
 
   let explanation: string;

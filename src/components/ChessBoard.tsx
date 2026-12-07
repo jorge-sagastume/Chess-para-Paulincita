@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Chess, type Square } from 'chess.js';
 import { motion } from 'motion/react';
 import type { PieceColor, PieceType, TutorialArrow } from '../types/chess';
@@ -148,6 +148,18 @@ function squareToGridPercent(sq: string, orientation: PieceColor): { left: strin
   return { left: `${col * 12.5}%`, top: `${row * 12.5}%` };
 }
 
+interface MoveAnimState {
+  id: number;
+  from: string;
+  to: string;
+  pieceType: PieceType;
+  pieceColor: PieceColor;
+  rookFrom?: string;
+  rookTo?: string;
+  capturedSquare?: string;
+  capturedPiece?: { type: PieceType; color: PieceColor };
+}
+
 export const ChessBoard: React.FC<ChessBoardProps> = ({
   fen,
   orientation = 'w',
@@ -168,6 +180,132 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
     to: string;
     color: PieceColor;
   } | null>(null);
+  const [moveAnim, setMoveAnim] = useState<MoveAnimState | null>(null);
+
+  const prevBoardRef = useRef<{
+    fen: string;
+    lastMove: { from: string; to: string } | null;
+    demoOverlay: BoardDemoOverlay | null;
+  }>({ fen, lastMove, demoOverlay });
+  const animTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (animTimerRef.current) {
+        window.clearTimeout(animTimerRef.current);
+      }
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    const prev = prevBoardRef.current;
+    prevBoardRef.current = { fen, lastMove, demoOverlay };
+
+    if (demoOverlay) {
+      if (animTimerRef.current) {
+        window.clearTimeout(animTimerRef.current);
+        animTimerRef.current = null;
+      }
+      setMoveAnim(null);
+      return;
+    }
+
+    // Do not re-animate a tutorial demonstration move right as its demoOverlay finishes
+    if (
+      prev.demoOverlay &&
+      lastMove &&
+      prev.demoOverlay.from === lastMove.from &&
+      prev.demoOverlay.to === lastMove.to
+    ) {
+      return;
+    }
+
+    if (!lastMove || lastMove.from === lastMove.to) {
+      if (animTimerRef.current) {
+        window.clearTimeout(animTimerRef.current);
+        animTimerRef.current = null;
+      }
+      setMoveAnim(null);
+      return;
+    }
+
+    const sameState =
+      prev.fen === fen &&
+      prev.lastMove?.from === lastMove.from &&
+      prev.lastMove?.to === lastMove.to;
+    if (sameState) return;
+
+    try {
+      const nextChess = new Chess(fen);
+      const movedPiece = nextChess.get(lastMove.to as Square);
+      if (!movedPiece) {
+        setMoveAnim(null);
+        return;
+      }
+
+      let capturedSquare: string | undefined;
+      let capturedPiece: { type: PieceType; color: PieceColor } | undefined;
+      try {
+        const prevChess = new Chess(prev.fen);
+        const capAtTo = prevChess.get(lastMove.to as Square);
+        if (capAtTo && capAtTo.color !== movedPiece.color) {
+          capturedSquare = lastMove.to;
+          capturedPiece = { type: capAtTo.type, color: capAtTo.color };
+        } else if (
+          movedPiece.type === 'p' &&
+          lastMove.from[0] !== lastMove.to[0] &&
+          !capAtTo
+        ) {
+          const epSq = `${lastMove.to[0]}${lastMove.from[1]}` as Square;
+          const epCap = prevChess.get(epSq);
+          if (epCap && epCap.color !== movedPiece.color) {
+            capturedSquare = epSq;
+            capturedPiece = { type: epCap.type, color: epCap.color };
+          }
+        }
+      } catch {
+        // ignore prev FEN parse errors
+      }
+
+      let rookFrom: string | undefined;
+      let rookTo: string | undefined;
+      if (movedPiece.type === 'k') {
+        const fromFile = FILES.indexOf(lastMove.from[0]);
+        const toFile = FILES.indexOf(lastMove.to[0]);
+        const rank = lastMove.from[1];
+        if (toFile - fromFile === 2) {
+          rookFrom = `h${rank}`;
+          rookTo = `f${rank}`;
+        } else if (fromFile - toFile === 2) {
+          rookFrom = `a${rank}`;
+          rookTo = `d${rank}`;
+        }
+      }
+
+      if (animTimerRef.current) {
+        window.clearTimeout(animTimerRef.current);
+      }
+
+      setMoveAnim({
+        id: Date.now() + Math.random(),
+        from: lastMove.from,
+        to: lastMove.to,
+        pieceType: movedPiece.type,
+        pieceColor: movedPiece.color,
+        rookFrom,
+        rookTo,
+        capturedSquare,
+        capturedPiece,
+      });
+
+      animTimerRef.current = window.setTimeout(() => {
+        setMoveAnim(null);
+        animTimerRef.current = null;
+      }, 440);
+    } catch {
+      setMoveAnim(null);
+    }
+  }, [fen, lastMove, demoOverlay]);
 
   const chess = useMemo(() => {
     try {
@@ -407,8 +545,26 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
                     <span className="absolute inset-1 rounded-full border-[4px] border-[#1C1B18]/30 pointer-events-none z-10" />
                   )}
 
-                  {/* Piece (hidden on source square during active demo flight) */}
-                  {piece && !(demoOverlay && demoOverlay.from === sq) && (
+                  {/* Captured piece lingering briefly under incoming moving piece */}
+                  {moveAnim?.capturedSquare === sq && moveAnim.capturedPiece && (
+                    <div
+                      className={`w-[84%] h-[84%] z-15 pointer-events-none opacity-85 ${
+                        boardTheme === 'black' && moveAnim.capturedPiece.color === 'b'
+                          ? 'drop-shadow-[0_0_2px_rgba(255,255,255,0.45)]'
+                          : ''
+                      }`}
+                    >
+                      <ChessPieceSvg
+                        type={moveAnim.capturedPiece.type}
+                        color={moveAnim.capturedPiece.color}
+                      />
+                    </div>
+                  )}
+
+                  {/* Piece (hidden on source during demo flight or on target during live move slide) */}
+                  {piece &&
+                    !(demoOverlay && demoOverlay.from === sq) &&
+                    !(moveAnim && (moveAnim.to === sq || moveAnim.rookTo === sq)) && (
                     <div
                       draggable={canInteractWithTurn && piece.color === currentTurn}
                       onDragStart={() => handleDragStart(sq, piece.color)}
@@ -431,6 +587,69 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
             })
           )}
         </div>
+
+        {/* Animated Live Move Flying Piece Layer */}
+        {moveAnim && !demoOverlay && (() => {
+          const startPos = squareToGridPercent(moveAnim.from, orientation);
+          const endPos = squareToGridPercent(moveAnim.to, orientation);
+          const isKnight = moveAnim.pieceType === 'n';
+          return (
+            <>
+              <motion.div
+                key={`move-${moveAnim.id}`}
+                initial={{
+                  left: startPos.left,
+                  top: startPos.top,
+                  scale: 1,
+                }}
+                animate={{
+                  left: endPos.left,
+                  top: endPos.top,
+                  scale: isKnight ? [1, 1.22, 1.02] : [1, 1.08, 1],
+                }}
+                transition={{
+                  duration: 0.42,
+                  ease: [0.22, 1, 0.36, 1],
+                }}
+                className="absolute w-[12.5%] h-[12.5%] z-35 pointer-events-none flex items-center justify-center"
+              >
+                <div
+                  className={`w-[86%] h-[86%] drop-shadow-[0_4px_10px_rgba(0,0,0,0.3)] ${
+                    boardTheme === 'black' && moveAnim.pieceColor === 'b'
+                      ? '[filter:drop-shadow(0_0_2px_rgba(255,255,255,0.45))_drop-shadow(0_4px_10px_rgba(0,0,0,0.3))]'
+                      : ''
+                  }`}
+                >
+                  <ChessPieceSvg type={moveAnim.pieceType} color={moveAnim.pieceColor} />
+                </div>
+              </motion.div>
+
+              {moveAnim.rookFrom && moveAnim.rookTo && (() => {
+                const rStart = squareToGridPercent(moveAnim.rookFrom, orientation);
+                const rEnd = squareToGridPercent(moveAnim.rookTo, orientation);
+                return (
+                  <motion.div
+                    key={`castle-rook-${moveAnim.id}`}
+                    initial={{ left: rStart.left, top: rStart.top, scale: 1 }}
+                    animate={{ left: rEnd.left, top: rEnd.top, scale: [1, 1.08, 1] }}
+                    transition={{ duration: 0.42, ease: [0.22, 1, 0.36, 1] }}
+                    className="absolute w-[12.5%] h-[12.5%] z-35 pointer-events-none flex items-center justify-center"
+                  >
+                    <div
+                      className={`w-[86%] h-[86%] drop-shadow-[0_4px_10px_rgba(0,0,0,0.3)] ${
+                        boardTheme === 'black' && moveAnim.pieceColor === 'b'
+                          ? '[filter:drop-shadow(0_0_2px_rgba(255,255,255,0.45))_drop-shadow(0_4px_10px_rgba(0,0,0,0.3))]'
+                          : ''
+                      }`}
+                    >
+                      <ChessPieceSvg type="r" color={moveAnim.pieceColor} />
+                    </div>
+                  </motion.div>
+                );
+              })()}
+            </>
+          );
+        })()}
 
         {/* Animated Demo Flying Piece Layer */}
         {demoOverlay && (() => {

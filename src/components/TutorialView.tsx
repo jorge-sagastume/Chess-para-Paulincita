@@ -322,7 +322,7 @@ export const TutorialView: React.FC<TutorialViewProps> = ({
           currentStep.midSequencePrompt ||
             '¡Ahora sí, mi cachetoncita hermosa! Ejecuta la captura eventual.'
         );
-      }, 480);
+      }, 540);
 
       return true;
     }

@@ -316,7 +316,7 @@ export const PlayCoachView: React.FC<PlayCoachViewProps> = ({
     if (chess.turn() !== coachColor || chess.isGameOver()) return;
 
     setCoachThinking(true);
-    const delayMs = difficulty === 'grandmaster' ? 500 : difficulty === 'hard' ? 460 : 400;
+    const delayMs = difficulty === 'grandmaster' || difficulty === 'hard' ? 320 : 520;
 
     const timer = window.setTimeout(() => {
       try {
